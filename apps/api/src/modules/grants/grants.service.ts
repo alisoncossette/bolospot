@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, ConflictException, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 interface CreateGrantDto {
   granteeHandle?: string;
@@ -17,6 +18,8 @@ interface RequestAccessDto {
   scopes: string[];
   reason?: string;
   agentName?: string;
+  /** Suggested delivery channel (slack, telegram, email…). Target prefs win. */
+  channelHint?: string;
 }
 
 @Injectable()
@@ -26,6 +29,7 @@ export class GrantsService {
   constructor(
     private prisma: PrismaService,
     private emailService: EmailService,
+    private notifications: NotificationsService,
   ) {}
 
   // ─── Audit trail (append-only) ──────────────────────────────────────
@@ -847,6 +851,7 @@ export class GrantsService {
         scopes: dto.scopes,
         reason: dto.reason,
         agentName: dto.agentName,
+        channelHint: dto.channelHint ? dto.channelHint.toLowerCase() : null,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
       },
     });
@@ -856,6 +861,24 @@ export class GrantsService {
       requestId: request.id, requestorHandle: rHandle, targetHandle: tHandle,
       widget: dto.widget, scopes: dto.scopes,
     }, 'SUCCESS', { agentName: dto.agentName, requestorHandle: rHandle });
+
+    // Fan out the approval dialog across the target's enabled channels.
+    // Fire-and-forget so request latency stays flat — delivery results
+    // are persisted onto the GrantRequest row for UI/audit.
+    this.notifications
+      .dispatchApproval({
+        requestId: request.id,
+        requestorHandle: rHandle,
+        targetId: target.id,
+        targetHandle: tHandle,
+        widget: dto.widget,
+        scopes: dto.scopes,
+        reason: dto.reason,
+        agentName: dto.agentName,
+        expiresAt: request.expiresAt,
+        channelHint: dto.channelHint,
+      })
+      .catch((err) => this.logger.error(`Approval dispatch failed: ${err.message}`));
 
     return {
       success: true,

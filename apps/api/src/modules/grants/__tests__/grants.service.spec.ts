@@ -1,6 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { GrantsService } from '../grants.service';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { EmailService } from '../../email/email.service';
+import { NotificationsService } from '../../notifications/notifications.service';
 import { NotFoundException, ConflictException, HttpException } from '@nestjs/common';
 
 // ─── Mock Prisma ────────────────────────────────────────────────────
@@ -10,6 +12,14 @@ const mockPrisma = {
   grant: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), upsert: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   grantRequest: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), count: jest.fn(), update: jest.fn() },
   auditLog: { create: jest.fn().mockResolvedValue({}) },
+};
+
+const mockEmail = {
+  sendEmail: jest.fn().mockResolvedValue({ success: true }),
+};
+
+const mockNotifications = {
+  dispatchApproval: jest.fn().mockResolvedValue([]),
 };
 
 describe('GrantsService', () => {
@@ -22,6 +32,8 @@ describe('GrantsService', () => {
       providers: [
         GrantsService,
         { provide: PrismaService, useValue: mockPrisma },
+        { provide: EmailService, useValue: mockEmail },
+        { provide: NotificationsService, useValue: mockNotifications },
       ],
     }).compile();
 

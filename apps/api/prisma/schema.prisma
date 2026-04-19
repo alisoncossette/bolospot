@@ -43,6 +43,16 @@ model User {
   planExpiresAt        DateTime?
   betaAccess           Boolean               @default(false)
   isSuperAdmin         Boolean               @default(false)
+  // ─── Approval delivery channels ────────────────────────────────────
+  // Which messaging surfaces receive approval dialogs for incoming
+  // access requests. "in_app" is always included on read if empty.
+  // Supported: in_app, email, slack, discord, teams, telegram,
+  // whatsapp, google_chat, matrix, webex, imessage, sms, webhook.
+  approvalChannels     String[]              @default(["in_app"])
+  // Per-channel configuration (webhook URLs, chat IDs, etc). Stored
+  // as JSON keyed by channel id. Secrets here should be treated as
+  // sensitive — never returned from public endpoints.
+  approvalChannelConfig Json?
   apiKeys              ApiKey[]
   approvedContacts     ApprovedContact[]
   bookingProfiles      BookingProfile[]
@@ -688,6 +698,11 @@ model GrantRequest {
   reason          String?   // "I'd like to schedule meetings with you"
   agentName       String?   // "OpenClaw", "Claude", etc.
   status          String    @default("PENDING") // PENDING, APPROVED, DECLINED, EXPIRED
+  // Requester's suggested delivery channel (slack, telegram, email…).
+  // User's own approvalChannels preferences always take precedence.
+  channelHint     String?
+  // Per-channel delivery attempt log: [{channel, success, error?, messageId?, at}]
+  deliveryResults Json?
   expiresAt       DateTime
   respondedAt     DateTime?
   createdAt       DateTime  @default(now())

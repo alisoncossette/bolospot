@@ -76,6 +76,44 @@ export interface RequestAccessInput {
   widget: string;
   scopes: string[];
   reason?: string;
+  agentName?: string;
+  /**
+   * Suggested delivery channel for the approval dialog (e.g. "slack",
+   * "telegram", "whatsapp", "email"). The target user's own channel
+   * preferences always take precedence; unknown or disabled channels
+   * are ignored.
+   */
+  channelHint?: ApprovalChannelId;
+}
+
+// ─── Approval channels ──────────────────────────────────────────────
+
+export type ApprovalChannelId =
+  | 'in_app'
+  | 'email'
+  | 'slack'
+  | 'discord'
+  | 'teams'
+  | 'telegram'
+  | 'whatsapp'
+  | 'google_chat'
+  | 'matrix'
+  | 'webex'
+  | 'imessage'
+  | 'sms'
+  | 'webhook';
+
+export interface ApprovalChannelDescriptor {
+  id: ApprovalChannelId;
+  label: string;
+  implemented: boolean;
+  configKeys: string[];
+}
+
+export interface ApprovalChannelPreferences {
+  channels: ApprovalChannelId[];
+  configured: Record<string, string[]>;
+  available: ApprovalChannelDescriptor[];
 }
 
 // ─── Relay ──────────────────────────────────────────────────────────

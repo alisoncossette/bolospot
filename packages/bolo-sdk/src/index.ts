@@ -18,4 +18,7 @@ export type {
   AckResult,
   BookingProfile,
   HandleLookup,
+  ApprovalChannelId,
+  ApprovalChannelDescriptor,
+  ApprovalChannelPreferences,
 } from './types.js';

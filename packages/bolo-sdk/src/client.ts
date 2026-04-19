@@ -15,6 +15,9 @@ import type {
   AckResult,
   BookingProfile,
   HandleLookup,
+  ApprovalChannelDescriptor,
+  ApprovalChannelId,
+  ApprovalChannelPreferences,
 } from './types.js';
 
 const DEFAULT_BASE_URL = 'https://api.bolospot.com';
@@ -120,9 +123,35 @@ export class BoloClient {
 
   /** Request access to a @handle's widget. */
   async requestAccess(input: RequestAccessInput): Promise<{ id: string; status: string }> {
-    return this.request(`/@${input.targetHandle.replace(/^@/, '').toLowerCase()}/access/request/key`, {
+    const { targetHandle, ...body } = input;
+    const clean = targetHandle.replace(/^@/, '').toLowerCase();
+    return this.request(`/@${clean}/request`, {
       method: 'POST',
-      body: input,
+      body,
+    });
+  }
+
+  // ─── Approval channels ────────────────────────────────────────────
+
+  /** List all approval-delivery channels Bolo supports. */
+  async listApprovalChannels(): Promise<ApprovalChannelDescriptor[]> {
+    const res = await this.request<{ channels: ApprovalChannelDescriptor[] }>('/approval-channels');
+    return res.channels;
+  }
+
+  /** Read which channels deliver approval dialogs to the authenticated user. */
+  async getMyApprovalChannels(): Promise<ApprovalChannelPreferences> {
+    return this.request<ApprovalChannelPreferences>('/users/me/approval-channels/key');
+  }
+
+  /** Set the list of approval channels for the authenticated user. */
+  async setMyApprovalChannels(
+    channels: ApprovalChannelId[],
+    config?: Record<string, Record<string, unknown> | null>,
+  ): Promise<ApprovalChannelPreferences> {
+    return this.request<ApprovalChannelPreferences>('/users/me/approval-channels', {
+      method: 'PUT',
+      body: { channels, config },
     });
   }
 

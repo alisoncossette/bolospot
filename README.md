@@ -93,6 +93,14 @@ Bolospot is the permission layer that makes the agentic economy safe for normal 
 | Trust leaks (transitive) | Non-transitive by design |
 | Cached tokens | Checked every single request |
 
+### How Bolospot compares to enterprise agent gateways
+
+Tools like NanoClaw + Vercel Chat SDK + OneCLI intercept an agent's *outbound* API calls and pop an approval card into Slack or Teams before releasing a secret. That's the enforcement layer — great for a DevOps team supervising its own agents, and it sits **inside one company's perimeter**.
+
+Bolospot is the layer above: a **persistent identity** (`@alice`), a **non-transitive trust graph**, and **instant cross-service revocation** that belongs to the human, not the app. A per-app approval gateway without a durable identity still leaves you with ten scattered consent logs and no way to revoke everything at once.
+
+The two are complementary. Bolospot says *who* this human is and *what they've said yes to*; a gateway enforces *this specific call*. Bolo ships approval delivery into the same 15 channels enterprise users already live in (see **Approval delivery** below) so the UX meets them there — without giving up the identity layer underneath.
+
 ---
 
 ## Who can request access
@@ -107,6 +115,65 @@ Anything can request access to you — a healthcare app, a scheduling service, a
 | 🧑‍💻 | **BoHire** | A recruiter wants to verify your credentials and schedule an interview |
 
 Any service, agent, or platform can request access: `POST /api/widgets/register`
+
+---
+
+## Approval delivery
+
+Every access request surfaces as an approval dialog wherever you already live. When a widget calls `POST /@:handle/request`, Bolo fans the approval card out to every channel you've enabled.
+
+| | Channel | Delivery |
+|---|---------|----------|
+| 💬 | Slack | Block-kit card with Approve / Decline buttons via incoming webhook |
+| 💬 | Microsoft Teams | MessageCard with actions via connector webhook |
+| 💬 | Discord | Embed with action links via webhook |
+| 💬 | Google Chat | Cards v2 with button list via webhook |
+| 💬 | Webex | Markdown message via incoming webhook |
+| 💬 | Matrix | `m.room.message` via homeserver access token |
+| 📱 | Telegram | Inline-keyboard card via Bot API |
+| 📱 | WhatsApp | Text + action links via WhatsApp Cloud API |
+| ✉️ | Email | Rich HTML card (Resend) |
+| 🔌 | Generic webhook | Signed JSON POST to any URL (HMAC-SHA256) |
+| 📱 | iMessage · SMS | Scaffolded; pluggable adapter (Photon / Twilio) |
+| 🏠 | Bolo app | Always on — requests appear in `/grants/requests` |
+
+Users pick channels once and Bolo persists the choice. Requesters can optionally pass `channel_hint` to suggest a surface, but **the target's preferences always win** — a spammy agent can't force a WhatsApp ping if you've only opted into in-app.
+
+```bash
+# Set the channels that deliver approval dialogs to you
+curl -X PUT https://api.bolospot.com/api/users/me/approval-channels \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "channels": ["in_app", "slack", "telegram", "email"],
+    "config": {
+      "slack":    { "webhookUrl": "https://hooks.slack.com/services/…" },
+      "telegram": { "botToken": "…", "chatId": "12345" }
+    }
+  }'
+```
+
+```typescript
+// SDK — same shape
+await bolo.setMyApprovalChannels(
+  ['in_app', 'slack', 'telegram', 'email'],
+  {
+    slack:    { webhookUrl: 'https://hooks.slack.com/services/…' },
+    telegram: { botToken: '…', chatId: '12345' },
+  },
+);
+
+// Request access, optionally suggesting a channel
+await bolo.requestAccess({
+  targetHandle: '@alice',
+  widget: 'calendar',
+  scopes: ['free_busy'],
+  reason: 'Vermont PT booking',
+  channelHint: 'slack',   // honored only if @alice enabled Slack
+});
+```
+
+Per-channel delivery attempts are logged on the request row (`deliveryResults`) so the UI and audit trail can show exactly where the card landed and what failed.
 
 ---
 
@@ -181,11 +248,15 @@ await bolo.requestAccess({
 Live: **[bolo-api/docs](https://bolo-api-650440848480.us-central1.run.app/api/docs)**
 
 ```
-POST   /api/grants              Grant access
-DELETE /api/grants/:id          Revoke instantly
-GET    /api/users/handle/:handle  Look up any handle
-POST   /api/widgets/register    Register a new widget type
-POST   /api/relay/send          Agent-to-agent message
+POST   /api/grants                         Grant access
+DELETE /api/grants/:id                     Revoke instantly
+GET    /api/users/handle/:handle           Look up any handle
+POST   /api/widgets/register               Register a new widget type
+POST   /api/@:handle/request               Request access (fans out approval dialog)
+GET    /api/approval-channels              List supported delivery channels
+GET    /api/users/me/approval-channels     Read my approval channels + configured keys
+PUT    /api/users/me/approval-channels     Update channels + per-channel config
+POST   /api/relay/send                     Agent-to-agent message
 ```
 
 ---

@@ -23,6 +23,7 @@ import { InternalAccessModule } from './modules/internal-access/internal-access.
 import { WidgetsModule } from './modules/widgets/widgets.module';
 import { RelayModule } from './modules/relay/relay.module';
 import { BillingModule } from './modules/billing/billing.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 
 @Module({
   imports: [
@@ -53,6 +54,7 @@ import { BillingModule } from './modules/billing/billing.module';
     WidgetsModule,
     RelayModule,
     BillingModule,
+    NotificationsModule,
   ],
 })
 export class AppModule {}

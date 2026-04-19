@@ -269,6 +269,11 @@ export class GrantsController {
         scopes: { type: 'array', items: { type: 'string' }, example: ['free_busy'] },
         reason: { type: 'string', example: 'I need to check your availability for scheduling' },
         agentName: { type: 'string', example: 'OpenClaw' },
+        channelHint: {
+          type: 'string',
+          example: 'slack',
+          description: 'Suggested delivery channel for the approval card. Target\'s own preferences still take precedence.',
+        },
       },
     },
   })
@@ -288,6 +293,7 @@ export class GrantsController {
       scopes: body.scopes,
       reason: body.reason,
       agentName: body.agentName, // Agent name is informational, not identity
+      channelHint: body.channelHint,
     });
   }
 }
