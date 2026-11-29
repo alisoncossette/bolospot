@@ -190,6 +190,12 @@ POST   /api/relay/send          Agent-to-agent message
 
 ---
 
+## License
+
+Bolospot is open source under the [MIT License](LICENSE): the API, the MCP server and the SDK. Use it, fork it, build your own variation.
+
+---
+
 <p align="center">
   <strong>AI is making decisions about you, for you, every day.<br/>Right now? You have no say.<br/>Bolospot changes that.</strong>
 </p>
