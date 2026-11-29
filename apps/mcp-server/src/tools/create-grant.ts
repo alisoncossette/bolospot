@@ -5,6 +5,9 @@ export const definition: ToolDefinition = {
   name: 'create_grant',
   description:
     'Grant a @handle or email address access to one of your permission categories. ' +
+    'If they already have access to that category, the scopes you pass are ADDED to what they have, ' +
+    'and the existing expiry and note are kept unless you pass new ones. ' +
+    'To set exactly these scopes (removing any others), pass mode "replace". ' +
     'If you provide an email for someone not on Bolo, a pending invite is created and they get a notification. ' +
     'When they sign up, the grant activates automatically. Use list_widgets to see available categories and scopes.',
   inputSchema: {
@@ -33,7 +36,16 @@ export const definition: ToolDefinition = {
       },
       expires_in_days: {
         type: 'number',
-        description: 'Number of days until this grant expires (optional, omit for no expiry)',
+        description:
+          'Number of days from now until this grant expires. Omit to keep the current expiry ' +
+          '(or no expiry for a new grant). Pass 0 to remove an existing expiry.',
+      },
+      mode: {
+        type: 'string',
+        enum: ['merge', 'replace'],
+        description:
+          '"merge" (default): add these scopes to any existing grant. ' +
+          '"replace": the grant will have exactly these scopes; others are removed.',
       },
     },
     required: ['widget', 'scopes'],
@@ -50,6 +62,12 @@ interface GrantResponse {
   createdAt: string;
   granteeRegistered: boolean;
   pendingInvite?: boolean;
+  /** The live grant before this call, or null if there was none. */
+  previous?: { scopes: string[]; expiresAt: string | null; note: string | null } | null;
+}
+
+function describeExpiry(expiresAt: string | null | undefined): string {
+  return expiresAt ? `expires ${expiresAt}` : 'no expiry';
 }
 
 export const handler: ToolHandler = async (args) => {
@@ -74,10 +92,11 @@ export const handler: ToolHandler = async (args) => {
   if (email) body.granteeEmail = email;
   if (args.note) body.note = args.note;
 
+  if (args.mode === 'replace' || args.mode === 'merge') body.mode = args.mode;
+
   if (args.expires_in_days !== undefined) {
     const days = args.expires_in_days as number;
-    const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
-    body.expiresAt = expiresAt;
+    body.expiresAt = days > 0 ? new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() : null;
   }
 
   const data = await apiCall<GrantResponse>('/grants/key', {
@@ -85,14 +104,27 @@ export const handler: ToolHandler = async (args) => {
     body,
   });
 
-  const expiry = data.expiresAt ? `expires ${data.expiresAt}` : 'no expiry';
   const target = data.granteeHandle || data.granteeEmail || email || handle;
+  const now = `${data.scopes.join(', ')} (${describeExpiry(data.expiresAt)})`;
   let summary: string;
 
-  if (data.pendingInvite) {
-    summary = `Created pending invite for ${target} → ${widget}: ${scopes.join(', ')} (${expiry}). They'll receive an email and the grant activates when they sign up.`;
+  // Report what actually changed, not what was asked for, so the agent can tell the user.
+  if (data.previous) {
+    const prev = data.previous;
+    const removed = prev.scopes.filter((s) => !data.scopes.includes(s));
+    const added = data.scopes.filter((s) => !prev.scopes.includes(s));
+    const parts = [
+      added.length ? `added ${added.join(', ')}` : 'no new scopes',
+      removed.length ? `REMOVED ${removed.join(', ')}` : null,
+      prev.expiresAt !== data.expiresAt
+        ? `expiry changed from ${describeExpiry(prev.expiresAt)} to ${describeExpiry(data.expiresAt)}`
+        : null,
+    ].filter(Boolean);
+    summary = `Updated ${target}'s existing ${widget} access: ${parts.join('; ')}. Now: ${now}.`;
+  } else if (data.pendingInvite) {
+    summary = `Created pending invite for ${target} → ${widget}: ${now}. They'll receive an email and the grant activates when they sign up.`;
   } else {
-    summary = `Granted ${data.granteeHandle} access to ${widget}: ${scopes.join(', ')} (${expiry}).`;
+    summary = `Granted ${target} access to ${widget}: ${now}.`;
   }
 
   return {

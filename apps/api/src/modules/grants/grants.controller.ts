@@ -156,7 +156,7 @@ export class GrantsController {
   @UseGuards(ApiKeyGuard, ApiKeyThrottleGuard)
   @RateLimit(20, 60)
   @ApiSecurity('api-key')
-  @ApiOperation({ summary: 'Create grant (API key)', description: 'Grant access to another @handle. Identity from API key.' })
+  @ApiOperation({ summary: 'Create or extend grant (API key)', description: 'Grant access to another @handle. Identity from API key. Merges into an existing grant by default.' })
   @ApiBody({
     schema: {
       type: 'object',
@@ -167,11 +167,17 @@ export class GrantsController {
         widget: { type: 'string', example: 'calendar' },
         scopes: { type: 'array', items: { type: 'string' }, example: ['free_busy'] },
         note: { type: 'string', example: 'My assistant' },
-        expiresAt: { type: 'string', format: 'date-time' },
+        expiresAt: { type: 'string', format: 'date-time', nullable: true, description: 'Omit to keep the current expiry (merge mode); null for no expiry' },
+        mode: {
+          type: 'string',
+          enum: ['merge', 'replace'],
+          default: 'merge',
+          description: 'merge (default): add scopes to any existing grant, keeping its expiry and note unless given. replace: set exactly these scopes.',
+        },
       },
     },
   })
-  @ApiResponse({ status: 201, description: 'Grant created' })
+  @ApiResponse({ status: 201, description: 'Grant created or updated. `previous` holds the live grant before this call, or null.' })
   async createGrantByKey(@Request() req: any, @Body() body: any) {
     if (!req.apiKeyUser?.id) {
       throw new ForbiddenException('API key must belong to a registered user');
@@ -182,7 +188,10 @@ export class GrantsController {
       widget: body.widget,
       scopes: body.scopes,
       note: body.note,
-      expiresAt: body.expiresAt ? new Date(body.expiresAt) : undefined,
+      // null clears the expiry; omitted keeps the existing one (in merge mode).
+      expiresAt: body.expiresAt === null ? null : body.expiresAt ? new Date(body.expiresAt) : undefined,
+      // Agents call this endpoint to "also allow X", so it merges by default.
+      mode: body.mode === 'replace' ? 'replace' : 'merge',
     });
   }
 
