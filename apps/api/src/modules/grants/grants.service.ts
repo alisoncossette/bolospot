@@ -8,7 +8,25 @@ interface CreateGrantDto {
   widget: string;
   scopes: string[];
   note?: string;
-  expiresAt?: Date;
+  /** undefined = not specified by caller; null = explicitly no expiry. */
+  expiresAt?: Date | null;
+  /**
+   * How a call relates to an existing grant for the same grantor + grantee + widget.
+   *  - 'replace' (default): the call carries the full desired state. Scopes not listed are
+   *    removed and an omitted expiresAt means no expiry. Used by the dashboard toggles.
+   *  - 'merge': the call adds to what is there. Scopes are unioned, and expiresAt/note are
+   *    only changed when the caller passes them. Used by agents (API key / MCP) and by
+   *    request approval, where "grant X" means "also allow X", never "allow only X".
+   */
+  mode?: GrantWriteMode;
+}
+
+export type GrantWriteMode = 'replace' | 'merge';
+
+interface GrantSnapshot {
+  scopes: string[];
+  expiresAt: Date | null;
+  note: string | null;
 }
 
 interface RequestAccessDto {
@@ -226,8 +244,40 @@ export class GrantsService {
   // ─── Grants ────────────────────────────────────────────────────────
 
   /**
+   * Work out the values to write for a grant, given what already exists.
+   * A previous grant only counts if it is still live (active, not revoked, not expired):
+   * merging into a dead grant must not resurrect its old scopes or a past expiry.
+   */
+  private resolveGrantWrite(
+    existing: { scopes: string[]; expiresAt: Date | null; note: string | null; isActive: boolean; revokedAt: Date | null } | null | undefined,
+    dto: CreateGrantDto,
+    scopes: string[],
+  ): { values: { scopes: string[]; expiresAt: Date | null; note: string | null | undefined }; previous: GrantSnapshot | null } {
+    const live =
+      existing && existing.isActive && !existing.revokedAt && (!existing.expiresAt || existing.expiresAt > new Date())
+        ? existing
+        : null;
+    const previous = live ? { scopes: live.scopes, expiresAt: live.expiresAt, note: live.note } : null;
+
+    if ((dto.mode ?? 'replace') === 'merge' && live) {
+      return {
+        values: {
+          scopes: Array.from(new Set([...live.scopes, ...scopes])),
+          expiresAt: dto.expiresAt !== undefined ? dto.expiresAt : live.expiresAt,
+          note: dto.note !== undefined ? dto.note : live.note,
+        },
+        previous,
+      };
+    }
+
+    // Replace (or nothing live to merge into): the call is the full state.
+    // note: undefined leaves the stored note untouched, matching prior behavior.
+    return { values: { scopes, expiresAt: dto.expiresAt || null, note: dto.note }, previous };
+  }
+
+  /**
    * Grant access to another @handle for a specific widget + scopes.
-   * This is the core Bolo primitive.
+   * This is the core Bolo primitive. See CreateGrantDto.mode for replace vs merge.
    */
   async createGrant(grantorId: string, dto: CreateGrantDto): Promise<Record<string, unknown>> {
     if (!dto.granteeHandle && !dto.granteeEmail) {
@@ -279,18 +329,20 @@ export class GrantsService {
       }
 
       // No user found — create a pending email-based grant
-      const grant = await this.prisma.grant.upsert({
-        where: {
-          grantorId_granteeEmail_widget: {
-            grantorId,
-            granteeEmail: email,
-            widget: dto.widget,
-          },
+      const emailKey = {
+        grantorId_granteeEmail_widget: {
+          grantorId,
+          granteeEmail: email,
+          widget: dto.widget,
         },
+      };
+      const existingEmailGrant = await this.prisma.grant.findUnique({ where: emailKey });
+      const { values, previous } = this.resolveGrantWrite(existingEmailGrant, dto, scopes);
+
+      const grant = await this.prisma.grant.upsert({
+        where: emailKey,
         update: {
-          scopes,
-          note: dto.note,
-          expiresAt: dto.expiresAt || null,
+          ...values,
           isActive: true,
           revokedAt: null,
         },
@@ -298,9 +350,7 @@ export class GrantsService {
           grantorId,
           granteeEmail: email,
           widget: dto.widget,
-          scopes,
-          note: dto.note,
-          expiresAt: dto.expiresAt || null,
+          ...values,
         },
       });
 
@@ -328,13 +378,15 @@ export class GrantsService {
         widget: widget.name,
       }).catch((err) => this.logger.error(`Failed to send pending grant email: ${err.message}`));
 
-      this.logger.log(`Email grant created: ${email} → ${dto.widget}:${scopes.join(',')}`);
+      this.logger.log(`Email grant created: ${email} → ${dto.widget}:${grant.scopes.join(',')}`);
       this.audit(grantorId, 'grant.create_email', {
         grantId: grant.id,
         granteeEmail: email,
         widget: dto.widget,
-        scopes,
-        expiresAt: dto.expiresAt || null,
+        mode: dto.mode ?? 'replace',
+        scopes: grant.scopes,
+        expiresAt: grant.expiresAt,
+        previous,
       });
 
       return {
@@ -347,6 +399,7 @@ export class GrantsService {
         expiresAt: grant.expiresAt,
         granteeRegistered: false,
         pendingInvite: true,
+        previous,
       };
     }
 
@@ -361,19 +414,22 @@ export class GrantsService {
       select: { id: true },
     });
 
-    // Upsert: update if grant already exists for this grantor+handle+widget
-    const grant = await this.prisma.grant.upsert({
-      where: {
-        grantorId_granteeHandle_widget: {
-          grantorId,
-          granteeHandle: cleanHandle.toLowerCase(),
-          widget: dto.widget,
-        },
+    // Upsert: update if grant already exists for this grantor+handle+widget.
+    // Whether the update replaces or merges is decided by dto.mode.
+    const handleKey = {
+      grantorId_granteeHandle_widget: {
+        grantorId,
+        granteeHandle: cleanHandle.toLowerCase(),
+        widget: dto.widget,
       },
+    };
+    const existingGrant = await this.prisma.grant.findUnique({ where: handleKey });
+    const { values, previous } = this.resolveGrantWrite(existingGrant, dto, scopes);
+
+    const grant = await this.prisma.grant.upsert({
+      where: handleKey,
       update: {
-        scopes,
-        note: dto.note,
-        expiresAt: dto.expiresAt || null,
+        ...values,
         granteeId: grantee?.id || null,
         isActive: true,
         revokedAt: null,
@@ -383,19 +439,19 @@ export class GrantsService {
         granteeHandle: cleanHandle.toLowerCase(),
         granteeId: grantee?.id || null,
         widget: dto.widget,
-        scopes,
-        note: dto.note,
-        expiresAt: dto.expiresAt || null,
+        ...values,
       },
     });
 
-    this.logger.log(`Grant created: @${cleanHandle} → ${dto.widget}:${scopes.join(',')}`);
+    this.logger.log(`Grant created: @${cleanHandle} → ${dto.widget}:${grant.scopes.join(',')}`);
     this.audit(grantorId, 'grant.create', {
       grantId: grant.id,
       granteeHandle: cleanHandle,
       widget: dto.widget,
-      scopes,
-      expiresAt: dto.expiresAt || null,
+      mode: dto.mode ?? 'replace',
+      scopes: grant.scopes,
+      expiresAt: grant.expiresAt,
+      previous,
     });
 
     return {
@@ -406,6 +462,7 @@ export class GrantsService {
       note: grant.note,
       expiresAt: grant.expiresAt,
       granteeRegistered: !!grantee,
+      previous,
     };
   }
 
@@ -742,6 +799,7 @@ export class GrantsService {
         widget: dto.widget,
         scopes: dto.scopes,
         note: dto.reason,
+        mode: 'merge',
       });
 
       this.logger.log(`Self-grant auto-approved: @${rHandle} ${dto.widget}:${dto.scopes.join(',')}`);
@@ -896,6 +954,9 @@ export class GrantsService {
         granteeHandle: request.requestorHandle,
         widget: request.widget,
         scopes: request.scopes,
+        // Approving a request adds what was asked for. It must not drop scopes the
+        // requester already had, or turn a time-limited grant into a permanent one.
+        mode: 'merge',
       });
     }
 

@@ -1,16 +1,20 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { GrantsService } from '../grants.service';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { EmailService } from '../../email/email.service';
 import { NotFoundException, ConflictException, HttpException } from '@nestjs/common';
 
 // ─── Mock Prisma ────────────────────────────────────────────────────
 const mockPrisma = {
   user: { findUnique: jest.fn(), findMany: jest.fn(), findFirst: jest.fn() },
   widget: { findUnique: jest.fn(), findMany: jest.fn(), upsert: jest.fn() },
-  grant: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), upsert: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+  grant: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), upsert: jest.fn(), update: jest.fn(), updateMany: jest.fn(), count: jest.fn() },
+  userEmail: { findFirst: jest.fn() },
   grantRequest: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), count: jest.fn(), update: jest.fn() },
   auditLog: { create: jest.fn().mockResolvedValue({}) },
 };
+
+const mockEmail = { send: jest.fn().mockResolvedValue(undefined), sendEmail: jest.fn().mockResolvedValue(undefined) };
 
 describe('GrantsService', () => {
   let service: GrantsService;
@@ -22,6 +26,7 @@ describe('GrantsService', () => {
       providers: [
         GrantsService,
         { provide: PrismaService, useValue: mockPrisma },
+        { provide: EmailService, useValue: mockEmail },
       ],
     }).compile();
 
@@ -35,6 +40,7 @@ describe('GrantsService', () => {
 
     beforeEach(() => {
       mockPrisma.widget.findUnique.mockResolvedValue(widget);
+      mockPrisma.grant.findUnique.mockResolvedValue(null); // no existing grant unless a test says so
     });
 
     it('should create a grant with valid scopes', async () => {
@@ -162,6 +168,141 @@ describe('GrantsService', () => {
           status: 'SUCCESS',
         }),
       });
+    });
+  });
+
+  // ─── Handoff contract: agent → grants store ───────────────────────
+  // Agents (MCP create_grant → POST /grants/key) and request approval mean
+  // "also allow X". The dashboard means "exactly these scopes". The store keeps
+  // one record per grantor+grantee+widget, so `mode` carries the meaning.
+  // Contract: in merge mode a call never removes a scope, and never changes
+  // an expiry or note the caller didn't mention.
+
+  describe('createGrant handoff contract (replace vs merge)', () => {
+    const widget = { slug: 'calendar', scopes: ['free_busy', 'events:read', 'events:create'], isActive: true };
+    const inAWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const live = {
+      scopes: ['events:read'],
+      expiresAt: inAWeek,
+      note: 'Dr. Smith — 1 week',
+      isActive: true,
+      revokedAt: null,
+    };
+
+    const setup = (existing: unknown) => {
+      jest.clearAllMocks();
+      mockPrisma.widget.findUnique.mockResolvedValue(widget);
+      mockPrisma.user.findUnique.mockResolvedValue({ id: 'grantee-1' });
+      mockPrisma.grant.findUnique.mockResolvedValue(existing);
+      mockPrisma.grant.upsert.mockImplementation(async (args: any) => ({
+        id: 'grant-1',
+        granteeHandle: 'drsmith',
+        widget: 'calendar',
+        ...args.update,
+      }));
+    };
+    const upsertUpdate = () => mockPrisma.grant.upsert.mock.calls[0][0].update;
+
+    it('merge: adding a scope keeps existing scopes, expiry and note', async () => {
+      setup(live);
+
+      const result = await service.createGrant('grantor-1', {
+        granteeHandle: 'drsmith', widget: 'calendar', scopes: ['events:create'], mode: 'merge',
+      });
+
+      expect(upsertUpdate().scopes).toEqual(['events:read', 'events:create']);
+      expect(upsertUpdate().expiresAt).toEqual(inAWeek);
+      expect(upsertUpdate().note).toBe('Dr. Smith — 1 week');
+      expect(result.previous).toEqual({ scopes: ['events:read'], expiresAt: inAWeek, note: 'Dr. Smith — 1 week' });
+    });
+
+    it('merge: no call that omits them removes a scope or extends the expiry', async () => {
+      for (const scopes of [['free_busy'], ['events:read'], ['events:create', 'free_busy']]) {
+        setup(live);
+        await service.createGrant('grantor-1', { granteeHandle: 'drsmith', widget: 'calendar', scopes, mode: 'merge' });
+
+        const update = upsertUpdate();
+        for (const had of live.scopes) expect(update.scopes).toContain(had);
+        for (const added of scopes) expect(update.scopes).toContain(added);
+        expect(update.expiresAt).toEqual(inAWeek);
+      }
+    });
+
+    it('merge: an explicit expiry or note from the caller still wins', async () => {
+      setup(live);
+      const later = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+      await service.createGrant('grantor-1', {
+        granteeHandle: 'drsmith', widget: 'calendar', scopes: ['free_busy'], mode: 'merge', expiresAt: later, note: 'extended',
+      });
+
+      expect(upsertUpdate().expiresAt).toEqual(later);
+      expect(upsertUpdate().note).toBe('extended');
+    });
+
+    it('merge: explicit null expiresAt clears the expiry', async () => {
+      setup(live);
+
+      await service.createGrant('grantor-1', {
+        granteeHandle: 'drsmith', widget: 'calendar', scopes: ['free_busy'], mode: 'merge', expiresAt: null,
+      });
+
+      expect(upsertUpdate().expiresAt).toBeNull();
+    });
+
+    it.each([
+      ['revoked', { ...live, isActive: false, revokedAt: new Date() }],
+      ['expired', { ...live, expiresAt: new Date(Date.now() - 1000) }],
+    ])('merge: a %s grant is not resurrected — only the new scopes are written', async (_label, dead) => {
+      setup(dead);
+
+      const result = await service.createGrant('grantor-1', {
+        granteeHandle: 'drsmith', widget: 'calendar', scopes: ['free_busy'], mode: 'merge',
+      });
+
+      expect(upsertUpdate().scopes).toEqual(['free_busy']);
+      expect(upsertUpdate().expiresAt).toBeNull();
+      expect(result.previous).toBeNull();
+    });
+
+    it('replace (default, dashboard toggles): scopes not listed are removed', async () => {
+      setup({ ...live, scopes: ['events:read', 'events:create'] });
+
+      const result = await service.createGrant('grantor-1', {
+        granteeHandle: 'drsmith', widget: 'calendar', scopes: ['events:read'],
+      });
+
+      expect(upsertUpdate().scopes).toEqual(['events:read']);
+      expect(result.previous).toEqual(expect.objectContaining({ scopes: ['events:read', 'events:create'] }));
+    });
+
+    it('merge applies to pending email grants too', async () => {
+      setup(live);
+      mockPrisma.user.findFirst.mockResolvedValue(null);
+      mockPrisma.userEmail.findFirst.mockResolvedValue(null);
+      mockPrisma.grant.count.mockResolvedValue(1);
+      mockPrisma.user.findUnique.mockResolvedValue({ name: 'Alison', handle: 'alison' });
+
+      await service.createGrant('grantor-1', {
+        granteeEmail: 'dr@example.com', widget: 'calendar', scopes: ['events:create'], mode: 'merge',
+      });
+
+      expect(mockPrisma.grant.upsert.mock.calls[0][0].where).toHaveProperty('grantorId_granteeEmail_widget');
+      expect(upsertUpdate().scopes).toEqual(['events:read', 'events:create']);
+      expect(upsertUpdate().expiresAt).toEqual(inAWeek);
+    });
+
+    it('approving an access request merges: no lost scopes, no permanent grant', async () => {
+      setup(live);
+      mockPrisma.grantRequest.findFirst.mockResolvedValue({
+        id: 'req-1', targetId: 'user-1', requestorHandle: 'drsmith', widget: 'calendar', scopes: ['free_busy'], status: 'PENDING',
+      });
+      mockPrisma.grantRequest.update.mockResolvedValue({});
+
+      await service.respondToRequest('user-1', 'req-1', true);
+
+      expect(upsertUpdate().scopes).toEqual(['events:read', 'free_busy']);
+      expect(upsertUpdate().expiresAt).toEqual(inAWeek);
     });
   });
 
