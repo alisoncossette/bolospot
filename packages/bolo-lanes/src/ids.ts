@@ -1,0 +1,55 @@
+import type { AgentId, AudienceRef, Connector, PersonId, SourceRef } from './types.js';
+
+// Ids begin with a letter or digit, so none can be "__proto__", and every
+// record lookup goes through `own`, so an id such as "constructor" finds nothing inherited.
+const NAME = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+const CONNECTOR = /^[a-z][a-z0-9_-]{0,31}$/;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const MAX_EXTERNAL_ID_CHARS = 256;
+
+export function personId(value: unknown): PersonId {
+  const name = typeof value === 'string' ? value.trim().replace(/^@/, '').toLowerCase() : '';
+  if (!NAME.test(name)) throw new TypeError(`Not a valid person handle: ${JSON.stringify(value)}`);
+  return name;
+}
+
+export function agentId(value: unknown): AgentId {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!NAME.test(name)) throw new TypeError(`Not a valid agent id: ${JSON.stringify(value)}`);
+  return name;
+}
+
+export function connectorId(value: unknown): Connector {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!CONNECTOR.test(name)) throw new TypeError(`Not a valid connector name: ${JSON.stringify(value)}`);
+  return name;
+}
+
+/** An id another system chose. Kept exactly as given: connectors compare them byte for byte. */
+export function externalId(value: unknown, what: string): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_EXTERNAL_ID_CHARS || CONTROL_CHARACTERS.test(value)) {
+    throw new TypeError(`Not a valid ${what}: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+export function audienceKey(ref: AudienceRef): string {
+  return `${connectorId(ref.connector)}:${encodeURIComponent(externalId(ref.audience, 'audience id'))}`;
+}
+
+export function sourceKey(ref: SourceRef): string {
+  return `${audienceKey(ref)}:${encodeURIComponent(externalId(ref.id, 'source id'))}`;
+}
+
+export function connectionKey(connector: Connector, person: PersonId): string {
+  return `${connector}:${person}`;
+}
+
+export function grantKey(grantor: PersonId, grantee: PersonId): string {
+  return `${grantor}>${grantee}`;
+}
+
+/** The record's own entry for `key`, never something inherited from Object. */
+export function own<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}

@@ -1,0 +1,47 @@
+{
+  "name": "@bolospot/lanes",
+  "version": "0.1.0",
+  "description": "Permission-aware memory for AI agents: every note keeps the audience of what it came from, and every read is checked against it",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./bolospot": {
+      "types": "./dist/bolospot.d.ts",
+      "import": "./dist/bolospot.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+  },
+  "keywords": [
+    "bolo",
+    "ai-agents",
+    "memory",
+    "permissions",
+    "provenance",
+    "access-control"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "devDependencies": {
+    "@types/jest": "^29.5.11",
+    "@types/node": "^20.10.6",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.1.1",
+    "typescript": "^5.9.3"
+  }
+}
