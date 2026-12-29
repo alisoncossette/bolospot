@@ -6,7 +6,7 @@
  * Every function answers "no" unless every condition is shown to hold.
  */
 import { scopesCover } from './scopes.js';
-import type { Audience, Connection, Connector, Lane, Note, PersonId, Source } from './types.js';
+import type { Audience, Connection, Connector, Lane, Note, PersonId, Source, SpaceId } from './types.js';
 
 export type DenyReason =
   | 'agent_unknown'
@@ -24,7 +24,11 @@ export type DenyReason =
   | 'audience_deleted'
   | 'audience_stale'
   | 'connection_missing'
-  | 'not_in_audience';
+  | 'not_in_audience'
+  | 'space_unknown'
+  | 'space_not_yours'
+  | 'outside_space'
+  | 'holds_credential';
 
 export interface Decision {
   allowed: boolean;
@@ -86,16 +90,18 @@ export function checkSource(person: PersonId, lane: Lane, sourceKey: string, fac
  * memory fed the note (be that person, or hold a live bolo from them that covers
  * this note) and every source that fed it. The author gets no exception: an
  * author who has left a channel can no longer read notes that came from it.
+ * The note must also be in the space the reader is working in.
  *
  * @param bolos for each person who has a live bolo for the reader, its scopes
  */
 export function checkRead(
-  reader: { person: PersonId; lane: Lane },
+  reader: { person: PersonId; lane: Lane; space?: SpaceId },
   note: Note,
   bolos: ReadonlyMap<PersonId, readonly string[]>,
   facts: Facts,
 ): Decision {
   if (!reader.lane.read) return deny('lane_no_read');
+  if (note.space !== reader.space) return deny('outside_space', note.id);
   if (note.deletedAt !== undefined) return deny('note_deleted', note.id);
   for (const origin of originsOf(note)) {
     if (origin === reader.person) continue;

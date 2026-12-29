@@ -38,6 +38,14 @@ describe('reading a note', () => {
     expect(checkRead(bob, note(), fromAlice, world())).toEqual({ allowed: true });
   });
 
+  it('is refused from any space but the one the note was written in', () => {
+    const inAcme = note({ space: 'acme' });
+    expect(checkRead({ ...bob, space: 'acme' }, inAcme, fromAlice, world())).toEqual({ allowed: true });
+    expect(checkRead({ ...bob, space: 'beta' }, inAcme, fromAlice, world())).toEqual({ allowed: false, reason: 'outside_space', subject: 'n1' });
+    expect(checkRead(bob, inAcme, fromAlice, world()).reason).toBe('outside_space');
+    expect(checkRead({ ...bob, space: 'acme' }, note(), fromAlice, world()).reason).toBe('outside_space');
+  });
+
   // Each of these is a second line of defence: the engine removes such notes, and the rule refuses them anyway.
   it('is refused when a source is gone, even if the note itself was left behind', () => {
     expect(reasonFor(world({ source: { deletedAt: NOW } }))).toBe('source_deleted');

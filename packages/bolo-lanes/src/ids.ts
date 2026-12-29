@@ -1,4 +1,5 @@
-import type { AgentId, AudienceRef, Connector, PersonId, SourceRef } from './types.js';
+import { isAbsolute } from 'node:path';
+import type { AgentId, AudienceRef, Connector, PersonId, SourceRef, SpaceId } from './types.js';
 
 // Ids begin with a letter or digit, so none can be "__proto__", and every
 // record lookup goes through `own`, so an id such as "constructor" finds nothing inherited.
@@ -6,6 +7,7 @@ const NAME = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 const CONNECTOR = /^[a-z][a-z0-9_-]{0,31}$/;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const MAX_EXTERNAL_ID_CHARS = 256;
+const MAX_FOLDER_CHARS = 4096;
 
 export function personId(value: unknown): PersonId {
   const name = typeof value === 'string' ? value.trim().replace(/^@/, '').toLowerCase() : '';
@@ -17,6 +19,20 @@ export function agentId(value: unknown): AgentId {
   const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
   if (!NAME.test(name)) throw new TypeError(`Not a valid agent id: ${JSON.stringify(value)}`);
   return name;
+}
+
+export function spaceId(value: unknown): SpaceId {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!NAME.test(name)) throw new TypeError(`Not a valid space name: ${JSON.stringify(value)}`);
+  return name;
+}
+
+/** A folder on this machine, as a full path. The caller resolves links before passing it in. */
+export function folderPath(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_FOLDER_CHARS || CONTROL_CHARACTERS.test(value) || !isAbsolute(value)) {
+    throw new TypeError(`Not a full folder path: ${JSON.stringify(value)}`);
+  }
+  return value;
 }
 
 export function connectorId(value: unknown): Connector {

@@ -11,5 +11,13 @@ export { scope, scopesCover } from './scopes.js';
 export { checkAudience, checkRead, checkSource, laneCovers } from './policy.js';
 export type { Decision, DenyReason, Facts } from './policy.js';
 export type {
-  Agent, AgentId, Audience, AudienceRef, Connection, Connector, Grant, Lane, LaneState, Note, PersonId, Source, SourceRef, StateStore,
+  Agent, AgentId, Audience, AudienceRef, Connection, Connector, Grant, Lane, LaneState, Note, PersonId, Source, SourceRef, Space, SpaceId, StateStore,
 } from './types.js';
+export { credentialKind } from './secrets.js';
+export { LaneMcp, renderNotes, serveStdio } from './mcp.js';
+export type { McpOptions } from './mcp.js';
+export {
+  KNOWN_AGENTS, LocalSessions, NotReady, SetupRefused, applySetup, defaultHome, isSetUp, openHome, planSetup, readState, spaceOfFolder, suggestSpaceName,
+} from './setup.js';
+export type { FolderSpace, LocalHome, SetupPlan, SetupRequest } from './setup.js';
+export { VERSION } from './version.js';

@@ -396,3 +396,115 @@ describe('inputs', () => {
     expect(contents(await alice.recall({ query: 'NOTE fir' }))).toEqual(['note first']);
   });
 });
+
+describe("spaces: walls inside one person's memory", () => {
+  async function twoClients() {
+    const t = setup();
+    await join(t.admin, 'alice');
+    await t.admin.registerAgent({ id: 'alice-codex', person: 'alice', lane: EVERYTHING });
+    await t.admin.createSpace({ id: 'acme', owner: 'alice' });
+    await t.admin.createSpace({ id: 'beta', owner: 'alice' });
+    return t;
+  }
+
+  it("shares a note between one person's agents inside a space, and with no other space", async () => {
+    const t = await twoClients();
+    const inAcme = await t.memory.openSession('alice-agent', { space: 'acme' });
+    await inAcme.write({ content: 'Acme deploys on Fridays' });
+
+    const otherAgent = await t.memory.openSession('alice-codex', { space: 'acme' });
+    const seen = await otherAgent.recall();
+    expect(contents(seen)).toEqual(['Acme deploys on Fridays']);
+    expect(seen[0]?.space).toBe('acme');
+
+    expect(await (await t.memory.openSession('alice-agent', { space: 'beta' })).recall()).toEqual([]);
+    // Another space is simply out of reach. It is not a refusal worth a line each.
+    expect(t.lastRecall()?.detail?.withheld).toEqual([]);
+    expect(await (await t.memory.openSession('alice-agent')).recall()).toEqual([]);
+  });
+
+  it('keeps a note written outside any space out of every space', async () => {
+    const t = await twoClients();
+    await (await t.memory.openSession('alice-agent')).write({ content: 'written nowhere in particular' });
+    expect(await (await t.memory.openSession('alice-agent', { space: 'acme' })).recall()).toEqual([]);
+    expect(contents(await (await t.memory.openSession('alice-agent')).recall())).toEqual(['written nowhere in particular']);
+  });
+
+  it('cannot delete a note from another space', async () => {
+    const t = await twoClients();
+    const { id } = await (await t.memory.openSession('alice-agent', { space: 'acme' })).write({ content: 'stays' });
+    const inBeta = await t.memory.openSession('alice-agent', { space: 'beta' });
+    await expect(inBeta.forget(id)).rejects.toMatchObject({ reason: 'note_not_found' });
+    expect(await t.noteCount()).toBe(1);
+  });
+
+  it('opens only in a space that exists and belongs to that person', async () => {
+    const t = await twoClients();
+    await join(t.admin, 'bob');
+    await expect(t.memory.openSession('bob-agent', { space: 'acme' })).rejects.toMatchObject({ reason: 'space_not_yours' });
+    await expect(t.memory.openSession('alice-agent', { space: 'nowhere' })).rejects.toMatchObject({ reason: 'space_unknown' });
+    expect(t.audit.events.filter(event => event.action === 'session.open' && event.outcome === 'denied').map(event => event.reason))
+      .toEqual(['space_not_yours', 'space_unknown']);
+    await expect(t.admin.createSpace({ id: 'acme', owner: 'bob' })).rejects.toThrow('another person');
+  });
+
+  it('stops a session whose space is gone', async () => {
+    const t = await twoClients();
+    const session = await t.memory.openSession('alice-agent', { space: 'acme' });
+    await session.write({ content: 'before' });
+    await t.store.update(state => {
+      delete state.spaces.acme;
+    });
+    await expect(session.recall()).rejects.toMatchObject({ reason: 'space_unknown' });
+    await expect(session.write({ content: 'after' })).rejects.toMatchObject({ reason: 'space_unknown' });
+    expect(await t.noteCount()).toBe(1);
+  });
+
+  it('gives a folder to one space only, by its full path', async () => {
+    const t = await twoClients();
+    await t.admin.bindFolder({ space: 'acme', folder: '/work/acme' });
+    await t.admin.bindFolder({ space: 'acme', folder: '/work/acme' });
+    await expect(t.admin.bindFolder({ space: 'beta', folder: '/work/acme' })).rejects.toThrow('already belongs to the space "acme"');
+    await expect(t.admin.bindFolder({ space: 'acme', folder: 'acme' })).rejects.toBeInstanceOf(TypeError);
+    await expect(t.admin.bindFolder({ space: 'nowhere', folder: '/work/x' })).rejects.toThrow('no space named');
+    expect(await t.store.read(state => state.spaces.acme?.folders)).toEqual(['/work/acme']);
+    await t.admin.unbindFolder('/work/acme');
+    expect(await t.store.read(state => state.spaces.acme?.folders)).toEqual([]);
+  });
+});
+
+describe('a note that looks like it holds a credential', () => {
+  // Built from pieces so that no scanner mistakes these made-up samples for real keys.
+  const samples: Array<[string, string]> = [
+    ['a private key', '-----BEGIN RSA PRIVATE ' + 'KEY-----'],
+    ['an AWS access key', 'AKIA' + 'ABCDEFGHIJKLMNOP'],
+    ['a GitHub token', 'gh' + 'p_' + 'a1'.repeat(18)],
+    ['an API key', 'sk' + '-proj-' + 'a1B2'.repeat(10)],
+    ['an API key', 'sk' + '-ant-api03-' + 'a1B2'.repeat(3) + '-' + 'c3D4'.repeat(8)],
+    ['a Slack token', 'xo' + 'xb-' + '1234567890-abcdefghij'],
+    ['a Stripe key', 'sk' + '_live_' + 'a1B2'.repeat(6)],
+    ['a Google API key', 'AI' + 'za' + 'a1B2c'.repeat(7)],
+    ['a signed sign-in token', ['eyJ' + 'a1B2'.repeat(4), 'eyJ' + 'c3D4'.repeat(4), 'e5F6'.repeat(4)].join('.')],
+    ['a password inside a web address', 'postgres://app:' + 'hunter2pass' + '@db.internal/main'],
+  ];
+
+  it.each(samples)('is refused, and recorded without the secret: %s', async (kind, secret) => {
+    const t = setup();
+    await join(t.admin, 'alice');
+    const alice = await t.memory.openSession('alice-agent');
+    await expect(alice.write({ content: `the deploy key is ${secret} for now` })).rejects.toMatchObject({ reason: 'holds_credential', subject: kind });
+    expect(await t.noteCount()).toBe(0);
+    expect(t.audit.events.at(-1)).toMatchObject({ action: 'note.write', outcome: 'denied', reason: 'holds_credential' });
+    expect(JSON.stringify(t.audit.events)).not.toContain(secret);
+  });
+
+  it('lets ordinary notes about keys and addresses through', async () => {
+    const t = setup();
+    await join(t.admin, 'alice');
+    const alice = await t.memory.openSession('alice-agent');
+    await alice.write({ content: 'The API key lives in the password manager under "deploy". Rotate it with scripts/rotate.sh.' });
+    await alice.write({ content: 'Docs: https://example.com/a:b@c and the dev server is http://localhost:3000/' });
+    await alice.write({ content: 'We use sk-learn-compatible-estimators-and-pipelines for the ranking task-management job.' });
+    expect(await t.noteCount()).toBe(3);
+  });
+});

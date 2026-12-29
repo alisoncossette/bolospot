@@ -55,6 +55,14 @@ describe('running with no outside service', () => {
     await expect(new FileStore(file).read(state => state)).rejects.toThrow();
   });
 
+  it('still reads a store written before spaces existed', async () => {
+    const file = join(freshDirectory(), 'state.json');
+    writeFileSync(file, JSON.stringify({ version: 1, agents: {}, connections: {}, audiences: {}, sources: {}, notes: {}, grants: {} }), { mode: 0o600 });
+    expect(await new FileStore(file).read(state => state.spaces)).toEqual({});
+    writeFileSync(file, JSON.stringify({ version: 1, agents: {}, connections: {}, audiences: {}, sources: {}, notes: {}, grants: {}, spaces: [] }), { mode: 0o600 });
+    await expect(new FileStore(file).read(state => state)).rejects.toThrow('not a lane store');
+  });
+
   it('keeps nothing from a change that was refused half-way, and leaves no lock behind', async () => {
     const file = join(freshDirectory(), 'state.json');
     const store = new FileStore(file);

@@ -2,17 +2,93 @@
 
 Memory for AI agents that keeps every agent in its lane.
 
-Every note remembers where it came from. Every read is checked, at that moment,
-against who is allowed to see those sources. What an agent writes carries the
-audience of everything it has read, so nothing is passed along to someone who
-could not have seen the original.
+One memory that your agents share (Claude Code, Codex, Cursor and others), with
+a wall between each client or project, kept entirely on your own machine. Every
+note remembers where it came from, and every read is checked, at that moment,
+against who is allowed to see it.
 
-It runs entirely on your own machine with no network connection. Bolospot can
-optionally decide the person-to-person approvals (bolos); nothing else ever
-leaves the machine.
+It plugs into each agent as an ordinary local tool. It never sits between an
+agent and its model provider, no API key passes through it, and nothing is sent
+anywhere. Bolospot can optionally decide person-to-person approvals (bolos);
+that is the only part that can open a connection, and it is off unless you turn it on.
 
-Status: early. The rules and the local store are built and tested. Connectors
-(Slack and others) and the tools that expose this to agents are not built yet.
+Status: early. The rules, the local store, the setup command and the agent
+tools are built and tested. Connectors (Slack and others) are not built yet,
+and the package is not on npm yet.
+
+## Start
+
+In a project folder:
+
+```sh
+bolo-lanes init
+```
+
+It shows what it would change and asks before changing anything:
+
+```
+Lane memory setup. Nothing has been changed yet.
+
+This will:
+  create  ~/.bolo-lanes  (a folder only you can open, holding the notes, the settings and the record)
+  add     the agents claude-code, codex, cursor for "me"; each may read and save notes
+  create  the space "acme"
+  put     /home/you/work/acme in the space "acme"
+
+It will not change any file in /home/you/work/acme, any of your agents' own settings, or anything online.
+
+Go ahead? [y/N]
+```
+
+Then connect each agent once, with the line it prints for that agent. For Claude Code:
+
+```sh
+claude mcp add --scope user lanes -- node /path/to/bin.js mcp --agent claude-code
+```
+
+After that the agent has memory in every folder you set up, and none anywhere
+else. Run `bolo-lanes init` in each further project to give it its own space.
+
+Until the package is published: run `npm install && npm run build` in this
+folder, and use `node dist/bin.js` in place of `bolo-lanes`.
+
+### What an agent gets
+
+Three tools: `memory_recall`, `memory_write` and `memory_forget`.
+
+- **One memory across your agents.** What Claude Code saves in a space, Codex
+  and Cursor find in that space.
+- **A wall between spaces.** A note saved for one client is not seen from
+  another client's folder.
+- **Nothing a model can steer.** A tool call cannot name a space, a person, an
+  agent or a note's labels. Those come from how you set things up.
+- **Notes come back marked as saved information**, not instructions, inside a
+  frame that the text of a note cannot imitate.
+- **Notes that look like they hold a key are refused.** This is a basic check
+  for well-known key formats, not a guarantee.
+
+### How the wall is decided
+
+- The space comes from the folder the agent is working in: that folder, or the
+  nearest folder above it that you set up.
+- Folders are compared by their real, full location. Two folders that happen to
+  share a name are two spaces, and setup refuses to merge them unless you ask
+  for that with `--space`.
+- A folder you have not set up has no memory. The tools say so and tell the
+  agent to ask you; setup is yours to run, never the agent's.
+- It is checked again on every call. Take a folder out of a space and the
+  agent stops at once. If an app has folders from two spaces open, memory refuses.
+
+### Lanes
+
+```sh
+bolo-lanes lane cursor read-only     # may read notes but not save them
+bolo-lanes lane codex off            # may not use memory
+bolo-lanes status                    # agents, spaces, folders, and the count of refusals
+```
+
+A change applies from the agent's next request. Running `init` again never
+widens a lane you narrowed.
 
 ## The rules
 
@@ -21,12 +97,13 @@ these hold right now:
 
 1. **The agent's lane allows it.** Each agent is registered with what it may do
    and which connectors it may touch. A lane can only narrow what its person can do.
-2. **The person can see every source the note came from.** Their own account in
+2. **The note is in the space the agent is working in.**
+3. **The person can see every source the note came from.** Their own account in
    that connector is tied to their identity, the connector has confirmed the
    member list recently, and their account is on it.
-3. **Every person whose memory fed the note has approved them.** A bolo names
+4. **Every person whose memory fed the note has approved them.** A bolo names
    exactly what is shared: one channel, one connector, own notes, or everything.
-4. **Nothing it came from has been deleted.** When a message or channel is
+5. **Nothing it came from has been deleted.** When a message or channel is
    deleted, the content of every note derived from it is removed.
 
 The strictest answer always wins, and the author gets no exception. Anything
@@ -40,9 +117,9 @@ Three more things follow from the design:
   note based on Alice's memory, Carol needs Alice's approval to read it. Bob's is not enough.
   If Alice takes back Bob's bolo, Bob loses that derived note too.
 - **Every refusal and every read across people is recorded,** and the record is
-  written before anything is handed back.
+  written before anything is handed back. The record never holds note content.
 
-## Use
+## Use as a library
 
 ```ts
 import { openLocalLaneMemory, scope } from '@bolospot/lanes';
@@ -85,17 +162,22 @@ Be clear about these before relying on it:
 
 - **It governs what goes through it.** The files are readable by their owner
   only, but a program running as the same operating-system user can open them
-  directly. Keeping agents apart on one machine needs a separate service or
-  separate user accounts.
-- **Reads have to be declared.** If an agent reads Slack through some other tool
-  and never calls `noteRead`, its notes are not labelled. The fix is to put the
-  read itself behind this library, which is the connector work still to come.
+  directly, and an agent that can run commands could run setup itself. Keeping
+  agents apart on one machine needs a separate service or separate user accounts.
+- **It does not capture anything by itself.** An agent saves a note when it
+  decides to. Nothing records your prompts or tool output in the background.
+- **Reads from connectors have to be declared.** If an agent reads Slack through
+  some other tool and never calls `noteRead`, its notes are not labelled. The fix
+  is to put the read itself behind this library, which is the connector work still to come.
 - **It cannot make a model forget.** Within one conversation, a model can repeat
   what it has already read. The rules decide what enters a conversation and what
   leaves it as a note.
 - **Membership is only as fresh as the connector's last sync.** A list that has
   not been confirmed within 15 minutes (configurable) is treated as no list.
 - **Search is plain word matching** for now.
+- **It goes by where the agent's app says it is working.** An app that starts
+  its tools in some other folder, and does not say which folders are open, gets
+  no memory rather than the wrong one.
 
 ## Tests
 
@@ -107,6 +189,10 @@ npm test
 The suite includes a check that no file except the optional Bolospot one can
 open a network connection or start a program, and that the package has no
 run-time dependencies.
+
+Tried so far: the test suite; the built program driven by the official Model
+Context Protocol client library; and Claude Code connecting to it. Not yet
+tried: a full conversation inside Claude Code, Codex or Cursor.
 
 ## License
 

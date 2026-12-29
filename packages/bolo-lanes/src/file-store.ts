@@ -69,6 +69,8 @@ export class FileStore implements StateStore {
     if (!isRecord(parsed) || parsed.version !== 1 || !RECORDS.every(name => isRecord(parsed[name]))) {
       throw new Error(`${this.file} is not a lane store this version can read`);
     }
+    if (parsed.spaces === undefined) parsed.spaces = {};
+    else if (!isRecord(parsed.spaces)) throw new Error(`${this.file} is not a lane store this version can read`);
     return parsed as unknown as LaneState;
   }
 

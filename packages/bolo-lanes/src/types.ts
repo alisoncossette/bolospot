@@ -7,6 +7,21 @@ export type AgentId = string;
 /** A system that content comes from: "slack", "gmail", "drive". */
 export type Connector = string;
 
+/** A wall inside one person's memory, such as one client or one project: "acme". */
+export type SpaceId = string;
+
+/**
+ * A space keeps one body of work apart from the rest. A session is opened in at
+ * most one space and can read and write that space's notes only.
+ */
+export interface Space {
+  id: SpaceId;
+  owner: PersonId;
+  /** Folders on this machine that belong to the space, as absolute paths. Local setup uses them; the rules never read them. */
+  folders: string[];
+  createdAt: number;
+}
+
 /**
  * What one agent may do. A lane can only narrow what its person can do:
  * it never lets an agent see something its person cannot.
@@ -85,6 +100,11 @@ export interface Note {
   content: string;
   topic?: string;
   /**
+   * The space it was written in. It can be read only from a session in that same
+   * space, and a note with no space only from a session with none.
+   */
+  space?: SpaceId;
+  /**
    * Every person whose memory fed this note, the owner included. A reader must be
    * each of them or hold a live grant from each of them.
    */
@@ -118,10 +138,11 @@ export interface LaneState {
   sources: Record<string, Source>;
   notes: Record<string, Note>;
   grants: Record<string, Grant>;
+  spaces: Record<string, Space>;
 }
 
 export function emptyState(): LaneState {
-  return { version: 1, agents: {}, connections: {}, audiences: {}, sources: {}, notes: {}, grants: {} };
+  return { version: 1, agents: {}, connections: {}, audiences: {}, sources: {}, notes: {}, grants: {}, spaces: {} };
 }
 
 /**

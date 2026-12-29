@@ -15,10 +15,11 @@
 import { randomUUID } from 'node:crypto';
 import { MemoryAudit, type AuditEvent, type AuditSink } from './audit.js';
 import { LocalGrants, type GrantAuthority } from './grants.js';
-import { agentId, audienceKey, connectionKey, connectorId, externalId, grantKey, own, personId, sourceKey } from './ids.js';
+import { agentId, audienceKey, connectionKey, connectorId, externalId, folderPath, grantKey, own, personId, sourceKey, spaceId } from './ids.js';
 import { checkAudience, checkRead, originsOf, type DenyReason, type Facts } from './policy.js';
+import { credentialKind } from './secrets.js';
 import type {
-  Agent, AgentId, AudienceRef, Connector, Lane, LaneState, Note, PersonId, SourceRef, StateStore,
+  Agent, AgentId, AudienceRef, Connector, Lane, LaneState, Note, PersonId, SourceRef, SpaceId, StateStore,
 } from './types.js';
 
 const DEFAULT_MAX_AUDIENCE_AGE_MS = 15 * 60 * 1000;
@@ -59,6 +60,8 @@ export interface RecalledNote {
   owner: PersonId;
   agent: AgentId;
   createdAt: number;
+  /** The space it was written in, if any. */
+  space?: SpaceId;
   /** Every person whose memory fed this note. */
   origins: PersonId[];
   /** Every source that fed this note. */
@@ -138,16 +141,35 @@ export class LaneMemory {
     this.admin = new LaneAdmin(this.core);
   }
 
-  /** Start one conversation for one registered agent. Its labels start empty. */
-  async openSession(agent: AgentId): Promise<LaneSession> {
+  /**
+   * Start one conversation for one registered agent. Its labels start empty.
+   * Opened in a space, it reads and writes that space's notes only; the space
+   * must belong to the agent's person.
+   */
+  async openSession(agent: AgentId, options: { space?: SpaceId } = {}): Promise<LaneSession> {
     const id = agentId(agent);
-    const found = await this.core.store.read(state => own(state.agents, id));
-    if (!found) {
-      await this.core.audit.record({ at: this.core.now(), action: 'session.open', outcome: 'denied', agent: id, reason: 'agent_unknown' });
-      throw new LaneDenied('agent_unknown', id);
+    const space = options.space === undefined ? undefined : spaceId(options.space);
+    const found = await this.core.store.read(state => ({
+      agent: own(state.agents, id),
+      space: space === undefined ? undefined : own(state.spaces, space),
+    }));
+    const refuse = async (reason: DenyReason, subject: string): Promise<never> => {
+      await this.core.audit.record({
+        at: this.core.now(), action: 'session.open', outcome: 'denied', agent: id, reason, subject,
+        ...(found.agent ? { person: found.agent.person } : {}),
+      });
+      throw new LaneDenied(reason, subject);
+    };
+    if (!found.agent) return refuse('agent_unknown', id);
+    if (space !== undefined) {
+      if (!found.space) return refuse('space_unknown', space);
+      if (found.space.owner !== found.agent.person) return refuse('space_not_yours', space);
     }
-    const session = new LaneSession(this.core, id, found.person, randomUUID());
-    await this.core.audit.record({ at: this.core.now(), action: 'session.open', outcome: 'allowed', person: found.person, agent: id, session: session.id });
+    const session = new LaneSession(this.core, id, found.agent.person, randomUUID(), space);
+    await this.core.audit.record({
+      at: this.core.now(), action: 'session.open', outcome: 'allowed', person: found.agent.person, agent: id, session: session.id,
+      ...(space !== undefined ? { detail: { space } } : {}),
+    });
     return session;
   }
 }
@@ -237,6 +259,45 @@ export class LaneAdmin {
       if (grant && grant.revokedAt === undefined) grant.revokedAt = now;
     });
     await this.record('grant.revoke', { from: grantor, to: grantee });
+  }
+
+  /** Create a space for a person, or confirm it is already theirs. A space never changes owner. */
+  async createSpace(input: { id: SpaceId; owner: PersonId }): Promise<void> {
+    const id = spaceId(input.id);
+    const owner = personId(input.owner);
+    const now = this.core.now();
+    await this.core.store.update(state => {
+      const existing = own(state.spaces, id);
+      if (existing && existing.owner !== owner) throw new Error(`The space "${id}" belongs to another person`);
+      if (!existing) state.spaces[id] = { id, owner, folders: [], createdAt: now };
+    });
+    await this.record('space.create', { space: id, owner });
+  }
+
+  /**
+   * Tie a folder on this machine to a space, so an agent working there is in that
+   * space. A folder belongs to one space. Pass the real path, with links resolved.
+   */
+  async bindFolder(input: { space: SpaceId; folder: string }): Promise<void> {
+    const id = spaceId(input.space);
+    const folder = folderPath(input.folder);
+    await this.core.store.update(state => {
+      const space = own(state.spaces, id);
+      if (!space) throw new Error(`There is no space named "${id}"`);
+      for (const other of Object.values(state.spaces)) {
+        if (other.id !== id && other.folders.includes(folder)) throw new Error(`That folder already belongs to the space "${other.id}"`);
+      }
+      if (!space.folders.includes(folder)) space.folders.push(folder);
+    });
+    await this.record('space.bind', { space: id, folder });
+  }
+
+  async unbindFolder(folderToUnbind: string): Promise<void> {
+    const folder = folderPath(folderToUnbind);
+    await this.core.store.update(state => {
+      for (const space of Object.values(state.spaces)) space.folders = space.folders.filter(existing => existing !== folder);
+    });
+    await this.record('space.unbind', { folder });
   }
 
   private assertLocalGrants(): void {
@@ -343,6 +404,8 @@ export class LaneSession {
     readonly agent: AgentId,
     readonly person: PersonId,
     readonly id: string,
+    /** The space this conversation is in, fixed when it was opened. */
+    readonly space?: SpaceId,
   ) {}
 
   /** The audience everything this session writes will carry. */
@@ -392,6 +455,12 @@ export class LaneSession {
     if (input.topic !== undefined && (typeof input.topic !== 'string' || input.topic.length > MAX_TOPIC_CHARS)) {
       throw new TypeError(`A topic is at most ${MAX_TOPIC_CHARS} characters`);
     }
+    const credential = credentialKind(`${input.content}\n${input.topic ?? ''}`);
+    if (credential !== undefined) {
+      const denial = new LaneDenied('holds_credential', credential);
+      await this.recordDenial('note.write', denial, {});
+      throw denial;
+    }
     if (input.sources?.length) await this.noteRead(input.sources);
     const note: Note = {
       id: randomUUID(),
@@ -402,6 +471,7 @@ export class LaneSession {
       sources: [...this.sources].sort(),
       createdAt: this.core.now(),
       ...(input.topic ? { topic: input.topic } : {}),
+      ...(this.space !== undefined ? { space: this.space } : {}),
     };
     await this.guarded('note.write', { note: note.id, origins: note.origins, sources: note.sources }, () =>
       this.core.store.update(state => {
@@ -447,10 +517,10 @@ export class LaneSession {
       const withheld: Array<{ note: string; reason: string; subject?: string }> = [];
       for (const note of snapshot.candidates) {
         if (allowed.length >= limit) break;
-        const decision = checkRead({ person: this.person, lane: snapshot.lane }, note, bolos, snapshot.facts);
+        const decision = checkRead({ person: this.person, lane: snapshot.lane, space: this.space }, note, bolos, snapshot.facts);
         if (decision.allowed) allowed.push(note);
-        // A note from someone who has given this person no bolo was never in reach; it is not worth a line each.
-        else if (decision.reason !== 'no_grant_from_origin') withheld.push({ note: note.id, reason: decision.reason!, ...(decision.subject ? { subject: decision.subject } : {}) });
+        // A note in another space, or from someone who has given this person no bolo, was never in reach; it is not worth a line each.
+        else if (decision.reason !== 'no_grant_from_origin' && decision.reason !== 'outside_space') withheld.push({ note: note.id, reason: decision.reason!, ...(decision.subject ? { subject: decision.subject } : {}) });
       }
 
       // The record is written before anything is handed back. If it cannot be written, nothing is returned.
@@ -475,6 +545,7 @@ export class LaneSession {
           return source ? [{ connector: source.connector, audience: source.audience, id: source.externalId }] : [];
         }),
         ...(note.topic ? { topic: note.topic } : {}),
+        ...(note.space !== undefined ? { space: note.space } : {}),
       }));
     } catch (error) {
       if (error instanceof LaneDenied) await this.recordDenial('note.recall', error, {});
@@ -488,7 +559,7 @@ export class LaneSession {
       this.core.store.update(state => {
         if (!this.currentAgent(state).lane.write) throw new LaneDenied('lane_no_write');
         const note = typeof noteId === 'string' ? own(state.notes, noteId) : undefined;
-        if (!note || note.deletedAt !== undefined || note.owner !== this.person) throw new LaneDenied('note_not_found');
+        if (!note || note.deletedAt !== undefined || note.owner !== this.person || note.space !== this.space) throw new LaneDenied('note_not_found');
         note.content = '';
         note.deletedAt = this.core.now();
         note.deletedBecause = 'forgotten';
@@ -496,11 +567,16 @@ export class LaneSession {
     );
   }
 
-  /** The agent as registered now. A removed agent, or one moved to another person, stops working at once. */
+  /** The agent as registered now. A removed agent, one moved to another person, or a space that is gone stops the session at once. */
   private currentAgent(state: Readonly<LaneState>): Agent {
     const agent = own(state.agents, this.agent);
     if (!agent) throw new LaneDenied('agent_unknown', this.agent);
     if (agent.person !== this.person) throw new LaneDenied('agent_changed', this.agent);
+    if (this.space !== undefined) {
+      const space = own(state.spaces, this.space);
+      if (!space) throw new LaneDenied('space_unknown', this.space);
+      if (space.owner !== this.person) throw new LaneDenied('space_not_yours', this.space);
+    }
     return agent;
   }
 
