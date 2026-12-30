@@ -27,6 +27,19 @@ export function spaceId(value: unknown): SpaceId {
   return name;
 }
 
+/** True for text shaped like the name of a person, an agent or a space. */
+export function isName(value: unknown): value is string {
+  return typeof value === 'string' && NAME.test(value);
+}
+
+/** True for text shaped like a reason or an action in the record, such as `lane_no_write` or `note.recall`. */
+export function isCode(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z][a-z_.]{0,63}$/.test(value);
+}
+
+/** The shape of the ids given to notes and conversations. Anything else an agent passes as an id is just text. */
+export const NOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /** A folder on this machine, as a full path. The caller resolves links before passing it in. */
 export function folderPath(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_FOLDER_CHARS || CONTROL_CHARACTERS.test(value) || !isAbsolute(value)) {

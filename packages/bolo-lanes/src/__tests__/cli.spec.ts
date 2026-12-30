@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -17,7 +17,7 @@ function sandbox() {
     return made;
   };
   /** Run the command as if typed in `cwd`. `answer` is what the person says at the prompt; leave it out for nobody at the keyboard. */
-  const run = async (cwd: string, argv: string[], answer?: boolean) => {
+  const run = async (cwd: string, argv: string[], answer?: boolean, now?: number) => {
     const out: string[] = [];
     const err: string[] = [];
     const asked: string[] = [];
@@ -30,6 +30,7 @@ function sandbox() {
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       ...(answer === undefined ? {} : { confirm: async (question: string) => { asked.push(question); return answer; } }),
+      ...(now === undefined ? {} : { now: () => now }),
     };
     const code = await main(argv, io);
     return { code, out: out.join('\n'), err: err.join('\n'), asked, io };
@@ -149,6 +150,128 @@ describe('bolo-lanes status, connect and lane', () => {
 
     expect((await t.run(acme, ['lane', 'nobody', 'off'])).code).toBe(2);
     expect((await t.run(acme, ['lane', 'cursor', 'everything'])).code).toBe(2);
+  });
+});
+
+describe('bolo-lanes watch', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const recordLines = (home: string) => readFileSync(join(home, 'audit.jsonl'), 'utf8').split('\n').filter(Boolean);
+
+  /** A set-up folder where cursor, held to reading, has tried six times to save. */
+  async function withAStubbornAgent() {
+    const t = sandbox();
+    const acme = t.folder('acme');
+    await t.run(acme, ['init', '--yes']);
+    await t.run(acme, ['lane', 'cursor', 'read-only']);
+    const cursor = await new LocalSessions({ directory: t.home, agent: 'cursor', cwd: acme }).session();
+    for (let attempt = 0; attempt < 6; attempt++) await cursor.write({ content: `the launch is on the ${attempt}th` }).catch(() => undefined);
+    return { ...t, acme, cursor };
+  }
+
+  it('says so when there is nothing to see, and creates nothing', async () => {
+    const t = sandbox();
+    const acme = t.folder('acme');
+    const before = await t.run(acme, ['watch']);
+    expect(before.code).toBe(0);
+    expect(before.out).toContain('Memory is not set up yet');
+    expect(existsSync(t.home)).toBe(false);
+
+    await t.run(acme, ['init', '--yes']);
+    await (await new LocalSessions({ directory: t.home, agent: 'codex', cwd: acme }).session()).write({ content: 'one note' });
+    const lines = recordLines(t.home).length;
+    const quiet = await t.run(acme, ['watch']);
+    expect(quiet.code).toBe(0);
+    expect(quiet.out).toContain(`No flags in the last 7 days. ${lines} lines of the record looked at.`);
+    expect(quiet.out).toContain('This sees only what went through memory.');
+    expect(recordLines(t.home)).toHaveLength(lines);
+  });
+
+  it('shows an agent that keeps being refused, notes it in the record once, and stops nothing', async () => {
+    const t = await withAStubbornAgent();
+    const first = await t.run(t.acme, ['watch']);
+    expect(first.code).toBe(0);
+    expect(first.out).toContain('1 flag in the last 7 days. Nothing was stopped: these are for you to look at.');
+    expect(first.out).toMatch(/ {2}warning {2}cursor was refused 6 times in under a minute: 6 for saving or deleting when its lane does not allow it\. {2}\(new\)\n {11}\d{4}-\d\d-\d\d \d\d:\d\d/);
+    expect(first.out).toContain('To stop an agent using memory:  bolo-lanes lane cursor off');
+    expect(first.out).not.toContain('the launch is on');
+
+    const second = await t.run(t.acme, ['watch']);
+    expect(second.out).toContain('cursor was refused 6 times');
+    expect(second.out).not.toContain('(new)');
+
+    const noted = recordLines(t.home).map(line => JSON.parse(line)).filter(event => event.action === 'watch.flag');
+    expect(noted).toHaveLength(1);
+    expect(noted[0]).toMatchObject({ outcome: 'allowed', agent: 'cursor', person: 'me', detail: { rule: 'refused_repeatedly', severity: 'warning', count: 6 } });
+
+    // Alert only: the agent's lane is untouched and it can still read.
+    expect((await readState(t.home)).agents.cursor?.lane).toEqual({ read: true, write: false, connectors: [] });
+    await expect(t.cursor.recall()).resolves.toEqual([]);
+
+    const status = await t.run(t.acme, ['status']);
+    expect(status.out).toContain('Watch    1 flag (see `bolo-lanes watch`) in the last 7 days');
+  });
+
+  it('looks back only as far as asked', async () => {
+    const t = await withAStubbornAgent();
+    const later = Date.now() + 30 * DAY;
+    const lines = recordLines(t.home).length;
+
+    const defaultWindow = await t.run(t.acme, ['watch'], undefined, later);
+    expect(defaultWindow.out).toContain('No flags in the last 7 days.');
+    // A flag is noted in the record when first seen, even if it is older than the days shown.
+    expect(recordLines(t.home)).toHaveLength(lines + 1);
+    expect((await t.run(t.acme, ['status'], undefined, later)).out).toContain('Watch    no flags in the last 7 days');
+
+    const wide = await t.run(t.acme, ['watch', '--days', '60'], undefined, later);
+    expect(wide.out).toContain('1 flag in the last 60 days.');
+    expect((await t.run(t.acme, ['watch', '--days', '1'], undefined, later)).out).toContain('No flags in the last 1 day.');
+
+    for (const bad of ['0', 'x', '-3', '1.5', '']) {
+      const refused = await t.run(t.acme, ['watch', '--days', bad]);
+      expect(refused.code).toBe(2);
+    }
+  });
+
+  it('says when part of the record cannot be read', async () => {
+    const t = await withAStubbornAgent();
+    appendFileSync(join(t.home, 'audit.jsonl'), '{"at": 12, "action": "note.wri\nnot a record line\n');
+    const result = await t.run(t.acme, ['watch']);
+    expect(result.out).toContain('1 flag in the last 7 days.');
+    expect(result.out).toContain('2 lines of the record could not be read. The record may have been damaged or changed by hand.');
+  });
+});
+
+describe('bolo-lanes feed', () => {
+  it('prints who read and wrote what, one JSON line each, without the text of any note', async () => {
+    const t = sandbox();
+    const acme = t.folder('acme');
+    expect((await t.run(acme, ['feed'])).code).toBe(2);
+    expect(existsSync(t.home)).toBe(false);
+
+    await t.run(acme, ['init', '--yes']);
+    const claude = await new LocalSessions({ directory: t.home, agent: 'claude-code', cwd: acme }).session();
+    const { id } = await claude.write({ content: 'acme deploys on fridays' });
+    const codex = await new LocalSessions({ directory: t.home, agent: 'codex', cwd: acme }).session();
+    await codex.recall({ query: 'deploys' });
+    await codex.write({ content: 'release notes go out thursday' });
+
+    const printed = await t.run(acme, ['feed']);
+    expect(printed.code).toBe(0);
+    const lines = printed.out.split('\n').map(line => JSON.parse(line));
+    expect(lines[0]).toEqual({ type: 'feed', name: 'bolo-lanes', version: 1 });
+    expect(lines.slice(1).map(line => [line.type, line.agent, line.space])).toEqual([
+      ['wrote', 'claude-code', 'acme'], ['read', 'codex', 'acme'], ['wrote', 'codex', 'acme'],
+    ]);
+    expect(lines[2]).toMatchObject({ note: id, written_by: 'claude-code' });
+    expect(lines[3]).toMatchObject({ from_notes: [id] });
+    expect(printed.out).not.toMatch(/fridays|thursday|deploys/);
+
+    const saved = await t.run(acme, ['feed', '--out', 'lanes-feed.jsonl']);
+    const file = join(acme, 'lanes-feed.jsonl');
+    expect(saved.out).toContain(`Wrote 4 lines to ${file}.`);
+    expect(saved.out).toContain('It never holds the text of a note.');
+    expect(readFileSync(file, 'utf8')).toBe(`${printed.out}\n`);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 });
 

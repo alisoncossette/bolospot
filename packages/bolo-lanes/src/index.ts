@@ -21,3 +21,9 @@ export {
 } from './setup.js';
 export type { FolderSpace, LocalHome, SetupPlan, SetupRequest } from './setup.js';
 export { VERSION } from './version.js';
+export { DEFAULT_RULES, findFlags } from './watch.js';
+export type { Flag, FlagRule, WatchRules } from './watch.js';
+export { FEED_VERSION, buildFeed } from './feed.js';
+export type { FeedLine } from './feed.js';
+export { parseRecord, readRecord } from './record.js';
+export type { RecordRead } from './record.js';

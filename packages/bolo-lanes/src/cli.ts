@@ -1,20 +1,24 @@
 /**
  * The `bolo-lanes` command: set memory up for a folder, see what is set up,
- * narrow an agent's lane, and serve an agent its memory tools.
+ * narrow an agent's lane, serve an agent its memory tools, and show which
+ * agents acted out of line.
  *
  * Setup always shows what it would change first and changes nothing until the
  * person says yes. It never edits a project's files or an agent's settings.
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, realpathSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { buildFeed } from './feed.js';
 import { agentId, own } from './ids.js';
 import { serveStdio } from './mcp.js';
+import { readRecord } from './record.js';
 import {
   KNOWN_AGENTS, LocalSessions, SetupRefused, applySetup, connectSteps, defaultHome, isSetUp, nothingToDo, openHome, planSetup, readState,
   spaceOfFolder, type SetupPlan,
 } from './setup.js';
 import type { Lane, LaneState } from './types.js';
 import { VERSION } from './version.js';
+import { findFlags, type Flag } from './watch.js';
 
 export interface CliIo {
   out(text: string): void;
@@ -27,7 +31,12 @@ export interface CliIo {
   stdout: NodeJS.WritableStream;
   /** Ask the person a yes-or-no question. Absent when nobody is at the keyboard. */
   confirm?: (question: string) => Promise<boolean>;
+  /** The time now, in milliseconds. Only tests set it. */
+  now?: () => number;
 }
+
+const DEFAULT_DAYS = 7;
+const DAY = 24 * 60 * 60 * 1000;
 
 const HELP = `bolo-lanes ${VERSION}: memory for your AI agents that keeps each one in its lane
 
@@ -40,6 +49,12 @@ const HELP = `bolo-lanes ${VERSION}: memory for your AI agents that keeps each o
   bolo-lanes connect   Show again how to connect each agent.
   bolo-lanes lane <agent> <read-write|read-only|off>
                        Change what one agent may do.
+  bolo-lanes watch     Show agents that acted out of line: refused again and again, unknown names,
+                       sudden bursts. It only tells you. It stops nothing.
+      --days <n>       How far back to look. Default: ${DEFAULT_DAYS}.
+  bolo-lanes feed      Print who read and wrote what, one line each, for a tool that looks for
+                       patterns across agents. It never holds the text of a note.
+      --out <file>     Write it to a file only you can open, instead of printing it.
   bolo-lanes mcp --agent <name>
                        Serve one agent its memory tools. Agents start this themselves.
 
@@ -47,7 +62,7 @@ const HELP = `bolo-lanes ${VERSION}: memory for your AI agents that keeps each o
 
 Everything stays on this machine. Nothing is sent anywhere.`;
 
-const WITH_VALUE = new Set(['--space', '--agents', '--as', '--agent', '--home']);
+const WITH_VALUE = new Set(['--space', '--agents', '--as', '--agent', '--home', '--days', '--out']);
 const SWITCHES = new Set(['--yes', '-y', '--help', '-h', '--version']);
 
 class Usage extends Error {}
@@ -138,11 +153,95 @@ async function init(flags: Map<string, string>, io: CliIo, directory: string): P
   return 0;
 }
 
-function countRefusals(directory: string): { lines: number; refused: number } {
-  const file = join(directory, 'audit.jsonl');
-  if (!existsSync(file)) return { lines: 0, refused: 0 };
-  const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
-  return { lines: lines.length, refused: lines.filter(line => line.includes('"outcome":"denied"')).length };
+const recordFile = (directory: string) => join(directory, 'audit.jsonl');
+
+const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+/** A moment in the person's own time zone, to the minute. */
+function when(at: number): string {
+  const date = new Date(at);
+  const two = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+function daysBack(flags: Map<string, string>): number {
+  const given = flags.get('--days');
+  if (given === undefined) return DEFAULT_DAYS;
+  const days = Number(given);
+  if (!/^\d{1,4}$/.test(given) || days < 1) throw new Usage('--days needs a whole number of days, 1 or more.');
+  return days;
+}
+
+/**
+ * Show the flags the record gives rise to. Each flag is written into the record
+ * the first time it is shown, so the record also says what was noticed and when.
+ */
+async function watch(flags: Map<string, string>, io: CliIo, directory: string): Promise<number> {
+  if (!isSetUp(directory)) {
+    io.out('Memory is not set up yet, so there is nothing to watch. Run `bolo-lanes init` inside a project folder.');
+    return 0;
+  }
+  const days = daysBack(flags);
+  const now = (io.now ?? Date.now)();
+  const record = readRecord(recordFile(directory));
+  const seen = new Set<string>();
+  for (const event of record.events) {
+    if (event.action === 'watch.flag' && typeof event.detail?.key === 'string') seen.add(event.detail.key);
+  }
+  // Flags are worked out over the whole record, so a flag is the same flag whenever it is looked at.
+  const all = findFlags(record.events);
+  const recent = all.filter(flag => flag.to >= now - days * DAY);
+  const fresh = all.filter(flag => !seen.has(flag.key));
+
+  if (fresh.length > 0) {
+    const home = openHome(directory);
+    for (const flag of fresh) {
+      await home.memory.audit.record({
+        at: now, action: 'watch.flag', outcome: 'allowed', agent: flag.agent,
+        ...(flag.person !== undefined ? { person: flag.person } : {}),
+        detail: { key: flag.key, rule: flag.rule, severity: flag.severity, count: flag.count, from: flag.from, to: flag.to },
+      });
+    }
+  }
+
+  const window = `the last ${plural(days, 'day')}`;
+  if (recent.length === 0) {
+    io.out(`No flags in ${window}. ${plural(record.events.length, 'line')} of the record looked at.`);
+  } else {
+    io.out(`${plural(recent.length, 'flag')} in ${window}. Nothing was stopped: these are for you to look at.\n`);
+    for (const flag of recent) {
+      const tag = seen.has(flag.key) ? '' : '  (new)';
+      io.out(`  ${flag.severity.padEnd(8)} ${flag.summary}${tag}`);
+      io.out(`  ${''.padEnd(8)} ${when(flag.from) === when(flag.to) ? when(flag.from) : `${when(flag.from)} to ${when(flag.to)}`}`);
+    }
+    const agents = [...new Set(recent.map(flag => flag.agent))].sort();
+    io.out(`\nTo stop an agent using memory:  bolo-lanes lane ${agents.length === 1 ? agents[0] : '<agent>'} off`);
+  }
+  if (record.unreadable > 0) {
+    io.out(`\n${plural(record.unreadable, 'line')} of the record could not be read. The record may have been damaged or changed by hand.`);
+  }
+  io.out('\nThis sees only what went through memory. It does not see what an agent does elsewhere on this machine.');
+  return 0;
+}
+
+function feed(flags: Map<string, string>, io: CliIo, directory: string): number {
+  if (!isSetUp(directory)) throw new Usage('Memory is not set up yet. Run `bolo-lanes init` first.');
+  const lines = buildFeed(readRecord(recordFile(directory)).events).map(line => JSON.stringify(line));
+  const out = flags.get('--out');
+  if (out === undefined) {
+    for (const line of lines) io.out(line);
+    return 0;
+  }
+  const file = resolve(io.cwd, out);
+  writeFileSync(file, `${lines.join('\n')}\n`, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  io.out(`Wrote ${plural(lines.length, 'line')} to ${file}.`);
+  io.out('It names your agents and spaces and says who read and wrote which note, by id. It never holds the text of a note.');
+  return 0;
+}
+
+function flagsInWords(found: readonly Flag[]): string {
+  return found.length === 0 ? 'no flags' : `${plural(found.length, 'flag')} (see \`bolo-lanes watch\`)`;
 }
 
 function status(state: LaneState, io: CliIo, directory: string): number {
@@ -174,8 +273,12 @@ function status(state: LaneState, io: CliIo, directory: string): number {
   const place = here === undefined ? undefined : spaceOfFolder(state, here);
   io.out(place ? `\nThis folder is in the space "${place.space}".` : '\nThis folder is not in any space, so agents have no memory here.');
 
-  const record = countRefusals(directory);
-  io.out(`\nRecord   ${record.lines} ${record.lines === 1 ? 'line' : 'lines'}, ${record.refused} refused  (${join(directory, 'audit.jsonl')})`);
+  const record = readRecord(recordFile(directory));
+  const refused = record.events.filter(event => event.outcome === 'denied').length;
+  const since = (io.now ?? Date.now)() - DEFAULT_DAYS * DAY;
+  const recent = findFlags(record.events).filter(flag => flag.to >= since);
+  io.out(`\nRecord   ${plural(record.events.length + record.unreadable, 'line')}, ${refused} refused  (${recordFile(directory)})`);
+  io.out(`Watch    ${flagsInWords(recent)} in the last ${DEFAULT_DAYS} days`);
   return 0;
 }
 
@@ -227,6 +330,10 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
       }
       case 'lane':
         return await lane(rest, io, directory);
+      case 'watch':
+        return await watch(flags, io, directory);
+      case 'feed':
+        return feed(flags, io, directory);
       case 'mcp': {
         const agent = flags.get('--agent');
         if (agent === undefined) throw new Usage('Use: bolo-lanes mcp --agent <name>');

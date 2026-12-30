@@ -12,9 +12,9 @@ agent and its model provider, no API key passes through it, and nothing is sent
 anywhere. Bolospot can optionally decide person-to-person approvals (bolos);
 that is the only part that can open a connection, and it is off unless you turn it on.
 
-Status: early. The rules, the local store, the setup command and the agent
-tools are built and tested. Connectors (Slack and others) are not built yet,
-and the package is not on npm yet.
+Status: early. The rules, the local store, the setup command, the agent tools
+and the alarms are built and tested. Connectors (Slack and others) are not
+built yet, and the package is not on npm yet.
 
 ## Start
 
@@ -89,6 +89,59 @@ bolo-lanes status                    # agents, spaces, folders, and the count of
 
 A change applies from the agent's next request. Running `init` again never
 widens a lane you narrowed.
+
+### Watch
+
+```sh
+bolo-lanes watch
+```
+
+```
+2 flags in the last 7 days. Nothing was stopped: these are for you to look at.
+
+  warning  cursor was refused 6 times in under a minute: 6 for saving or deleting when its lane does not allow it.  (new)
+           2026-12-30 05:14
+  notice   Something asked for memory once under the name "helper", which is not one of your agents.  (new)
+           2026-12-30 05:14
+```
+
+Simple counting rules over the record. Each looks at one agent at a time:
+
+| Flag | Raised when |
+| --- | --- |
+| refused repeatedly | 5 requests refused within 10 minutes |
+| unknown agent | anything asks for memory under a name that is not one of your agents |
+| folders not set up | an agent asks from 3 different folders that are not set up, within an hour |
+| key attempts | an agent tries twice within an hour to save something that looks like a key |
+| burst | 40 requests within 2 minutes |
+
+A flag tells you. It stops nothing: to stop an agent, use `bolo-lanes lane <agent> off`.
+A note that is merely held back from an agent's search does not count against
+that agent, because the agent did not ask for that note. Each flag is written
+into the record the first time it is shown.
+
+### Feed
+
+```sh
+bolo-lanes feed --out lanes-feed.jsonl
+```
+
+Who read and wrote what, one JSON line each, for a tool that looks for patterns
+across many agents: a fact passed along a chain of agents, or one agent that
+everything starts to pass through. Lane memory writes the feed; it does not
+send it anywhere.
+
+```json
+{"type":"wrote","at":1798607653305,"person":"me","space":"acme","agent":"claude-code","note":"22ac…","from_notes":[],"sources":[],"origins":["me"]}
+{"type":"read","at":1798607653348,"person":"me","space":"acme","agent":"codex","note":"22ac…","written_by":"claude-code","owner":"me"}
+{"type":"wrote","at":1798607653350,"person":"me","space":"acme","agent":"codex","note":"3cdb…","from_notes":["22ac…"],"sources":[],"origins":["me"]}
+```
+
+Line types: `wrote`, `read`, `opened` (items read from a connector), `forgot`,
+`refused`, `held_back` (a note that matched a search but was withheld) and
+`flag`. The feed names your agents and spaces, so treat it as private. It never
+holds the text of a note, a topic or a search, and neither does the record it
+is made from.
 
 ## The rules
 
@@ -166,6 +219,9 @@ Be clear about these before relying on it:
   agents apart on one machine needs a separate service or separate user accounts.
 - **It does not capture anything by itself.** An agent saves a note when it
   decides to. Nothing records your prompts or tool output in the background.
+- **The alarms see only what goes through memory,** one agent at a time, and
+  only tell you. They do not see what an agent does elsewhere on the machine,
+  and a program that can change the record file can hide from them.
 - **Reads from connectors have to be declared.** If an agent reads Slack through
   some other tool and never calls `noteRead`, its notes are not labelled. The fix
   is to put the read itself behind this library, which is the connector work still to come.
@@ -191,8 +247,9 @@ open a network connection or start a program, and that the package has no
 run-time dependencies.
 
 Tried so far: the test suite; the built program driven by the official Model
-Context Protocol client library; and Claude Code connecting to it. Not yet
-tried: a full conversation inside Claude Code, Codex or Cursor.
+Context Protocol client library; Claude Code connecting to it; and `watch` and
+`feed` run on the built program after real tool calls. Not yet tried: a full
+conversation inside Claude Code, Codex or Cursor.
 
 ## License
 

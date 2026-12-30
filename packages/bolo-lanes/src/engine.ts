@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { MemoryAudit, type AuditEvent, type AuditSink } from './audit.js';
 import { LocalGrants, type GrantAuthority } from './grants.js';
-import { agentId, audienceKey, connectionKey, connectorId, externalId, folderPath, grantKey, own, personId, sourceKey, spaceId } from './ids.js';
+import { agentId, audienceKey, connectionKey, connectorId, externalId, folderPath, grantKey, NOTE_ID, own, personId, sourceKey, spaceId } from './ids.js';
 import { checkAudience, checkRead, originsOf, type DenyReason, type Facts } from './policy.js';
 import { credentialKind } from './secrets.js';
 import type {
@@ -555,10 +555,12 @@ export class LaneSession {
 
   /** Delete one of this person's own notes. Any other note answers "not found". */
   async forget(noteId: string): Promise<void> {
-    await this.guarded('note.forget', { note: noteId }, () =>
+    // The id comes from the agent and could be any text. Only something shaped like an id goes into the record.
+    const shaped = typeof noteId === 'string' && NOTE_ID.test(noteId);
+    await this.guarded('note.forget', shaped ? { note: noteId } : {}, () =>
       this.core.store.update(state => {
         if (!this.currentAgent(state).lane.write) throw new LaneDenied('lane_no_write');
-        const note = typeof noteId === 'string' ? own(state.notes, noteId) : undefined;
+        const note = shaped ? own(state.notes, noteId) : undefined;
         if (!note || note.deletedAt !== undefined || note.owner !== this.person || note.space !== this.space) throw new LaneDenied('note_not_found');
         note.content = '';
         note.deletedAt = this.core.now();
